@@ -70,5 +70,123 @@ class Contracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             clamp_leg_target(q,np.ones(12)*4,dq,20,1.5,torque,limits)
 
+    def test_dls2_policy_leg_permutation_roundtrip(self):
+        dls2 = np.arange(12, dtype=float)
+        pol = legs_dls2_to_policy(dls2)
+        np.testing.assert_array_equal(pol, [0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11])
+        np.testing.assert_array_equal(legs_policy_to_dls2(pol), dls2)
+        self.assertEqual([LEG_NAMES[i] for i in DLS2_TO_POLICY], list(POLICY_LEG_NAMES))
+        self.assertEqual([POLICY_LEG_NAMES[i] for i in POLICY_TO_DLS2], list(LEG_NAMES))
+
+    def test_standard_policy_adapter_contract_ordering_and_timing(self):
+        from policy_adapter import DEFAULT_POLICY_DIR, StandardBasePolicy
+
+        seen = []
+        def mock_runner(obs_1x300):
+            self.assertEqual(obs_1x300.shape, (1, 300))
+            self.assertEqual(obs_1x300.dtype, np.float32)
+            seen.append(obs_1x300.copy())
+            # Return distinct values per policy index: hip=0.1..0.4, thigh=0.5..0.8, calf=0.9..1.2
+            return np.linspace(0.1, 1.2, 12, dtype=np.float32)
+
+        policy = StandardBasePolicy(DEFAULT_POLICY_DIR, runner=mock_runner, prewarm=False)
+        self.assertEqual(policy.schema, 'go2-standard-piper-legacy7999-timing-com-height-v5')
+        np.testing.assert_allclose(policy.default_joint_pos_leg, np.tile([0.0, 0.9, -1.8], 4))
+        np.testing.assert_allclose(policy.arm_observation_reference, np.zeros(6))
+
+        # Step 0: standing command (zero velocity) -> gait clock must be -1
+        legs = policy.default_joint_pos_leg + np.arange(12, dtype=float) * 0.01
+        vels = np.arange(12, dtype=float) * 0.02
+        arm = np.array([0.0, 1.0, -1.2, 0.0, 0.2, 0.0])
+        out0 = policy.step(
+            linear_b=[0.01, -0.02, 0.03],
+            angular_b=[0.04, 0.05, 0.06],
+            gravity_b=[0.0, 0.0, -1.0],
+            target_cmd_5d=[0.0, 0.0, 0.0, 0.1, -0.02],
+            legs_dls2=legs,
+            leg_vel_dls2=vels,
+            arm_pos=arm,
+        )
+        frame0 = policy.history[-1]
+        np.testing.assert_allclose(frame0[0:3], [0.01, -0.02, 0.03], atol=1e-6)
+        np.testing.assert_allclose(frame0[3:6], [0.04, 0.05, 0.06], atol=1e-6)
+        np.testing.assert_allclose(frame0[6:9], [0.0, 0.0, -1.0], atol=1e-6)
+        # Pitch and height slewed by COMMAND_RATE * 0.02 = [0.006, 0.0008]
+        np.testing.assert_allclose(frame0[9:14], [0.0, 0.0, 0.0, 0.006, -0.0008], atol=1e-6)
+        # Leg pos error and vel must be in policy order (hips, thighs, calves)
+        np.testing.assert_allclose(frame0[14:26], legs_dls2_to_policy(legs - policy.default_joint_pos_leg), atol=1e-6)
+        np.testing.assert_allclose(frame0[26:38], legs_dls2_to_policy(vels), atol=1e-6)
+        np.testing.assert_allclose(frame0[38:50], np.zeros(12), atol=1e-6)
+        np.testing.assert_allclose(frame0[50:54], [-1.0, -1.0, -1.0, -1.0], atol=1e-6)
+        np.testing.assert_allclose(frame0[54:60], arm, atol=1e-6)
+        # Filtered output at step 0: default + 0.5 * (0.8 * action + 0.2 * 0), converted back to DLS2 order
+        raw = np.linspace(0.1, 1.2, 12, dtype=np.float32)
+        expected_out0 = legs_policy_to_dls2(policy.default_leg_policy + 0.5 * 0.8 * raw)
+        np.testing.assert_allclose(out0, expected_out0, atol=1e-6)
+
+        # Step 1 & 2: moving command exceeds 0.01 norm on step 2 -> gait phase activates
+        policy.step([0, 0, 0], [0, 0, 0], [0, 0, -1], [0.3, 0, 0, 0, 0], legs, vels, arm)
+        policy.step([0, 0, 0], [0, 0, 0], [0, 0, -1], [0.3, 0, 0, 0, 0], legs, vels, arm)
+        frame2 = policy.history[-1]
+        expected_phase2 = (np.array([0.0, 0.5, 0.5, 0.0]) + 3 * 1.4 * 0.02) % 1.0
+        np.testing.assert_allclose(frame2[50:54], expected_phase2, atol=1e-5)
+        np.testing.assert_allclose(frame2[38:50], raw, atol=1e-6)
+
+        # Immediate velocity stop (B pause) zeroes vx/vy/wz immediately while preserving smooth pose slew
+        policy.step([0, 0, 0], [0, 0, 0], [0, 0, -1], [0.0, 0.0, 0.0, 0.0, 0.0],
+                    legs, vels, arm, stop_velocity=True)
+        np.testing.assert_allclose(policy.ramped_cmd[:3], [0.0, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(policy.history[-1][50:54], [-1.0, -1.0, -1.0, -1.0], atol=1e-6)
+
+    def test_standard_policy_onnx_inference_smoke(self):
+        try:
+            import onnxruntime  # noqa: F401
+        except ImportError:
+            self.skipTest('onnxruntime not installed')
+        from policy_adapter import DEFAULT_POLICY_DIR, StandardBasePolicy
+
+        policy = StandardBasePolicy(DEFAULT_POLICY_DIR, prewarm=True)
+        for _ in range(5):
+            target = policy.step(
+                linear_b=[0.0, 0.0, 0.0],
+                angular_b=[0.0, 0.0, 0.0],
+                gravity_b=[0.0, 0.0, -1.0],
+                target_cmd_5d=[0.0, 0.0, 0.0, 0.0, 0.0],
+                legs_dls2=policy.default_joint_pos_leg,
+                leg_vel_dls2=np.zeros(12),
+                arm_pos=policy.default_arm_pose,
+            )
+            self.assertEqual(target.shape, (12,))
+            self.assertTrue(np.isfinite(target).all())
+            self.assertLess(np.max(np.abs(target - policy.default_joint_pos_leg)), 1.5)
+
+    def test_standard_policy_torchscript_inference_smoke(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest('torch not installed')
+        from policy_adapter import DEFAULT_POLICY_DIR, StandardBasePolicy
+
+        jit = torch.jit.load(str(DEFAULT_POLICY_DIR / 'policy.pt'), map_location='cpu').eval()
+        def torch_runner(obs_1x300):
+            with torch.inference_mode():
+                return jit(torch.from_numpy(obs_1x300))[0].numpy()
+
+        policy = StandardBasePolicy(DEFAULT_POLICY_DIR, runner=torch_runner, prewarm=True)
+        for _ in range(5):
+            target = policy.step(
+                linear_b=[0.0, 0.0, 0.0],
+                angular_b=[0.0, 0.0, 0.0],
+                gravity_b=[0.0, 0.0, -1.0],
+                target_cmd_5d=[0.0, 0.0, 0.0, 0.0, 0.0],
+                legs_dls2=policy.default_joint_pos_leg,
+                leg_vel_dls2=np.zeros(12),
+                arm_pos=policy.default_arm_pose,
+            )
+            self.assertEqual(target.shape, (12,))
+            self.assertTrue(np.isfinite(target).all())
+            # Sanity: standing policy targets stay reasonable near home stance
+            self.assertLess(np.max(np.abs(target - policy.default_joint_pos_leg)), 1.5)
+
 
 if __name__=='__main__':unittest.main()

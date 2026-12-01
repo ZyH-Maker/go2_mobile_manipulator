@@ -1,0 +1,146 @@
+{
+  "schema": "go2-standard-piper-legacy7999-timing-com-height-v5",
+  "robot": "Go2+standard-PiPER",
+  "vision": false,
+  "input_size": 300,
+  "frame_size": 60,
+  "history": 5,
+  "output_size": 12,
+  "observation_order": [
+    "linear_velocity_b:3",
+    "angular_velocity_b:3",
+    "projected_gravity_b:3",
+    "vx_vy_wz:3",
+    "pitch_height_offset:2",
+    "leg_position_error:12",
+    "leg_velocity:12",
+    "previous_raw_action:12",
+    "gait_phase:4",
+    "arm_position_error:6"
+  ],
+  "history_order": "oldest_to_newest",
+  "leg_names": [
+    "FL_hip_joint",
+    "FR_hip_joint",
+    "RL_hip_joint",
+    "RR_hip_joint",
+    "FL_thigh_joint",
+    "FR_thigh_joint",
+    "RL_thigh_joint",
+    "RR_thigh_joint",
+    "FL_calf_joint",
+    "FR_calf_joint",
+    "RL_calf_joint",
+    "RR_calf_joint"
+  ],
+  "arm_names": [
+    "joint1",
+    "joint2",
+    "joint3",
+    "joint4",
+    "joint5",
+    "joint6"
+  ],
+  "default_leg_position": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.9,
+    0.9,
+    0.9,
+    0.9,
+    -1.8,
+    -1.8,
+    -1.8,
+    -1.8
+  ],
+  "default_arm_position": [
+    0.0,
+    1.0,
+    -1.2,
+    0.0,
+    0.2,
+    0.0
+  ],
+  "arm_observation_reference": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "command_low": [
+    -0.5,
+    -0.25,
+    -0.5,
+    -0.3,
+    -0.08
+  ],
+  "command_high": [
+    0.5,
+    0.25,
+    0.5,
+    0.3,
+    0.05
+  ],
+  "command_rate": [
+    0.5,
+    0.5,
+    0.8,
+    0.3,
+    0.04
+  ],
+  "dt": 0.005,
+  "decimation": 4,
+  "command_schedule": {
+    "resample_steps_before_timeout": 300,
+    "stop_steps_before_timeout": 150,
+    "pitch_steps_before_timeout": 100,
+    "stationary_env_count": 500,
+    "pitch_range": [
+      -0.3,
+      0.3
+    ],
+    "random_height": true,
+    "height_resample_seconds": [
+      3.0,
+      6.0
+    ]
+  },
+  "policy_input_timing": "commands_and_phase_advance_after_reward_before_next_observation",
+  "linear_velocity_reference": "root_rigid_body_com_in_base_link_axes",
+  "action_scale": 0.5,
+  "action_clip": 6.0,
+  "action_alpha": 0.8,
+  "leg_pd": [
+    20.0,
+    1.5
+  ],
+  "arm_pd": [
+    200.0,
+    10.0
+  ],
+  "arm_speed": 0.4363323129985824,
+  "arm_acceleration": 0.8726646259971648,
+  "base_height": 0.3,
+  "pitch_reference": "terrain_pitch_plus_command",
+  "critic_size": 333,
+  "actor_hidden_dims": [
+    128,
+    128,
+    128
+  ],
+  "critic_hidden_dims": [
+    128,
+    128,
+    128
+  ],
+  "training_leg_actuator": "PaceDCMotor",
+  "calf_velocity_limit": 15.7,
+  "training_design_sha256": "b0f1a22809cf84b79af547e3af17a0cc79db4f36e3bcb3b030eb93f837b730a8",
+  "height_reference": "mean_local_ground_plus_offset",
+  "gripper": "fixed_open_0.04m",
+  "model_sha256": "b631bfb5e0d0478900dc28f99485dfb329dcd2e47326b2800cae5ca16acf3c5f"
+}

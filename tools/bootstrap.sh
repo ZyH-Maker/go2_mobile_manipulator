@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install Python dependencies only. Requires the ROS Foxy/PyTorch container.
+# Install Python dependencies only. Requires the ROS Foxy container.
 set -eo pipefail
 GMM_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 mkdir -p "$GMM_ROOT/runtime/reports" "$GMM_ROOT/runtime/logs/arm" "$GMM_ROOT/runtime/logs/base"

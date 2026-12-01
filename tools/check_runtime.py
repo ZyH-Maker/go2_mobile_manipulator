@@ -17,13 +17,12 @@ def check(name, fn):
         result["checks"][name] = {"ok": False, "error": repr(exc)}
 
 
-# Match policy_controller's import order on aarch64: reserve OpenMP TLS
-# before ROS/MuJoCo load their libraries.
-check("torch", lambda: str(importlib.import_module("torch").__file__))
+# Match base_controller's import order on aarch64: load ONNX Runtime/OpenMP
+# before ROS/MuJoCo consume static TLS slots. PyTorch is not required at runtime.
 for module in [
+    "onnxruntime",
     "rclpy", "unitree_go.msg", "unitree_api.msg", "dls2_interface.msg",
     "mujoco",
-    "onnxruntime",
 ]:
     check(module, lambda module=module: str(importlib.import_module(module).__file__))
 
@@ -31,8 +30,9 @@ for module in [
 def model_check():
     import mujoco
     model = mujoco.MjModel.from_xml_path(str(
-        root / "third_party/locomotion_policy/deploy/mujoco/models/scene_flat.xml"
+        root / "third_party/locomotion_policy/sim2sim/assets/scene_flat.xml"
     ))
+    assert model.nq == 25 and model.nv == 24 and model.nu == 18, (model.nq, model.nv, model.nu)
     return {"nq": model.nq, "nv": model.nv, "nu": model.nu,
             "mujoco_version": mujoco.__version__}
 
@@ -40,42 +40,46 @@ def model_check():
 def inference_check():
     import numpy as np
     import onnxruntime as ort
-    policy = root / "models/policies/arm_moving_clock/exported/policy.onnx"
+    sys.path.insert(0, str(root / "third_party/locomotion_policy"))
+    import policy_contract as spec
+    policy_dir = root / "models/policies/go2_piper_hip095"
+    manifest = spec.validate_manifest(policy_dir / "policy_contract.json")
+    policy = policy_dir / "policy.onnx"
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
     session = ort.InferenceSession(str(policy), sess_options=options,
                                    providers=["CPUExecutionProvider"])
-    output = session.run(None, {"obs": np.zeros((1, 300), dtype=np.float32)})[0]
+    output = session.run(None, {session.get_inputs()[0].name: np.zeros((1, 300), dtype=np.float32)})[0]
     assert output.shape == (1, 12) and np.isfinite(output).all()
-    return {"input": session.get_inputs()[0].shape, "output": list(output.shape)}
+    return {"schema": manifest["schema"], "input": session.get_inputs()[0].shape, "output": list(output.shape)}
 
 
 def wrapper_check():
     import numpy as np
-    import mujoco
-    deploy = root / "third_party/locomotion_policy/deploy"
-    sys.path.insert(0, str(deploy))
-    from locomotion_policy_wrapper import LocomotionPolicyWrapper
-    model = mujoco.MjModel.from_xml_path(str(deploy / "mujoco/models/scene_flat.xml"))
-    wrapper = LocomotionPolicyWrapper(model)
+    loco_dir = root / "locomotion"
+    if str(loco_dir) not in sys.path:
+        sys.path.insert(0, str(loco_dir))
+    from policy_adapter import StandardBasePolicy
+    wrapper = StandardBasePolicy(root / "models/policies/go2_piper_hip095")
     for _ in range(5):
-        output = wrapper.compute_control(
-            base_pos=np.array([0., 0., 0.3]), base_ori_euler_xyz=np.zeros(3),
-            base_quat_wxyz=np.array([1., 0., 0., 0.]),
-            base_lin_vel=np.zeros(3), base_ang_vel=np.zeros(3),
-            heading_orientation_SO3=np.eye(3),
-            joints_pos_leg=wrapper.default_joint_pos_leg.copy(),
-            joints_vel_leg=np.zeros(12), ref_base_lin_vel=np.zeros(3),
-            ref_base_ang_vel=np.zeros(3), ref_pose_command=np.zeros(2),
-            joints_pos_arm=wrapper.default_joint_pos_arm.copy())
+        output = wrapper.step(
+            linear_b=np.zeros(3),
+            angular_b=np.zeros(3),
+            gravity_b=np.array([0., 0., -1.]),
+            target_cmd_5d=np.zeros(5),
+            legs_dls2=wrapper.default_joint_pos_leg.copy(),
+            leg_vel_dls2=np.zeros(12),
+            arm_pos=wrapper.default_arm_pose.copy(),
+        )
         assert output.shape == (12,) and np.isfinite(output).all()
-    return {"policy_hz": wrapper.RL_FREQ, "history": list(wrapper._observation_history.shape),
+    return {"policy": wrapper.policy_name, "schema": wrapper.schema,
+            "policy_hz": wrapper.rl_freq, "history": list(wrapper.history.shape),
             "target_shape": list(output.shape)}
 
 
 check("mujoco_model", model_check)
 check("onnx_inference", inference_check)
-check("upstream_policy_wrapper", wrapper_check)
+check("standard_policy_adapter", wrapper_check)
 
 
 def binary_check(relative_path):

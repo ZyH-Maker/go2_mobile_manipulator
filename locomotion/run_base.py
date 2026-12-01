@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--interface', required=True, help='Go2 DDS 网卡，例如 eth1')
+    parser.add_argument('--policy', type=Path, default=ROOT/'models/policies/go2_piper_hip095',
+                        help='底盘策略目录（需包含 policy.onnx 与 policy_contract.json）')
     parser.add_argument('--policy-kp', type=float, default=20.0, help='策略阶段 Kp，默认 20；范围 (0, 70]')
     parser.add_argument('--policy-kd', type=float, default=1.5, help='策略阶段 Kd，默认 1.5；范围 [0, 6]')
     args = parser.parse_args()
@@ -24,6 +26,8 @@ def main():
         validate_policy_pd(args.policy_kp, args.policy_kd)
     except ValueError as exc:
         parser.error(str(exc))
+    if not (args.policy/'policy.onnx').is_file() or not (args.policy/'policy_contract.json').is_file():
+        parser.error('策略目录缺少 policy.onnx 或 policy_contract.json：' + str(args.policy))
     if not Path('/sys/class/net', args.interface).exists():
         parser.error('网卡不存在')
     lock = open('/tmp/go2_piper_s2r_live.lock', 'a')
@@ -60,11 +64,13 @@ def main():
             children.append(subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
                                              start_new_session=True))
         command = [sys.executable, str(ROOT/'locomotion/base_controller.py'),
+                   '--policy', str(args.policy),
                    '--policy-kp', str(args.policy_kp), '--policy-kd', str(args.policy_kd),
                    '--lock-fd', str(lock.fileno()), '--output', str(out/'control.jsonl')]
         for child in children:
             command += ['--peer-pid', str(child.pid)]
         print('日志目录：', out, flush=True)
+        print('策略目录：', args.policy, flush=True)
         print('准备 PD=60/5；策略 PD=%g/%g' % (args.policy_kp, args.policy_kd), flush=True)
         print('从独立机械臂执行节点读取真实状态。L1 准备 Go2；Y 启动策略。本程序不控制机械臂。', flush=True)
         coordinator = subprocess.Popen(command, pass_fds=(lock.fileno(),), start_new_session=True)

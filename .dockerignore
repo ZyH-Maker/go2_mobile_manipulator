@@ -1,0 +1,4 @@
+# The repository is bind-mounted at runtime (-v ...:/workspace/go2_mobile_manipulator),
+# so docker build does not need to send project sources or meshes to the daemon.
+*
+!Dockerfile

@@ -1,0 +1,27 @@
+# Enforce LF line endings across Windows and Linux/Jetson so shell scripts and
+# SHA256-verified XML/JSON policy contract files remain byte-identical.
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.bash text eol=lf
+*.py text eol=lf
+*.xml text eol=lf
+*.urdf text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+Dockerfile text eol=lf
+
+# Binary assets
+*.onnx binary
+*.pt binary
+*.pth binary
+*.STL binary
+*.stl binary
+*.obj binary
+*.dae binary
+*.so binary
+*.png binary
+*.jpg binary
+*.mp4 binary

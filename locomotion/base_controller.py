@@ -9,15 +9,16 @@ import signal
 import sys
 import time
 
-# Load Torch/OpenMP before MuJoCo and ROS consume aarch64's static TLS slots.
-import torch
+# Load ONNX Runtime (and OpenMP) before MuJoCo and ROS consume aarch64's static
+# TLS slots. Runtime inference uses ONNX only; PyTorch is not required.
+import onnxruntime  # noqa: F401
 import mujoco
 import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Float64MultiArray
 from std_srvs.srv import SetBool
 from unitree_go.msg import LowState
 from unitree_api.msg import Request, Response
@@ -25,18 +26,14 @@ from dls2_interface.msg import BaseState, BlindState, TrajectoryGenerator
 
 
 from base_core import (ARM_NAMES, LEG_NAMES, L1, Y, B, L2, R2, Lifecycle,
-                       vector, named_arm, remote, neutral,
+                       vector, named_arm, remote, neutral, validate_command_5d,
                        check_feedback, clamp_leg_target, arm_limits_from_urdf, validate_policy_pd)
-
-ROOT = Path(__file__).resolve().parents[1]
-DEPLOY = ROOT/'third_party/locomotion_policy/deploy'
-sys.path[:0] = [str(DEPLOY), str(DEPLOY/'mujoco')]
-from locomotion_policy_wrapper import LocomotionPolicyWrapper
-import mujoco_utils
+from policy_adapter import DEFAULT_POLICY_DIR, DEFAULT_SCENE_XML, ROOT, StandardBasePolicy
+from mujoco_state import refresh_base_state
 
 
 class PolicyController(Node):
-    def __init__(self, output, peer_pids=(), policy_kp=20.0, policy_kd=1.5):
+    def __init__(self, output, peer_pids=(), policy_kp=20.0, policy_kd=1.5, policy_dir=DEFAULT_POLICY_DIR):
         self.policy_kp, self.policy_kd = validate_policy_pd(policy_kp, policy_kd)
         super().__init__('locopilot_policy')
         self.life = Lifecycle()
@@ -52,30 +49,45 @@ class PolicyController(Node):
         self.old_keys = None
         self.axes = np.zeros(3)
         self.keys = 0
-        self.command = np.zeros(3)
+        self.command = np.zeros(5)
+        self.ext_cmd = None
+        self.ext_cmd_at = -float('inf')
         self.hal_active = False
         self.rpc = self.service_future = None
         self.started = self.dwell = None
         self.leg_start = None
         self.fault_stop_sent = False
-        self.model = mujoco.MjModel.from_xml_path(str(DEPLOY/'mujoco/models/scene_flat.xml'))
+        self.scene_xml = DEFAULT_SCENE_XML
+        self.model = mujoco.MjModel.from_xml_path(str(self.scene_xml))
         self.data = mujoco.MjData(self.model)
-        self.policy = LocomotionPolicyWrapper(self.model)
-        # Prewarm ONNX before creating any control publishers or timers.
-        self.policy.policy.run(None, {self.policy.policy.get_inputs()[0].name:
-                                     np.zeros((1, 300), dtype=np.float32)})
-        self.joint_limits = np.array([self.model.jnt_range[self.model.joint(n).id] for n in LEG_NAMES])
+        self.base_id = self.model.body('base').id
+        self.leg_qpos_ids = [self.model.joint(n).qposadr[0] for n in LEG_NAMES]
+        self.leg_dof_ids = [self.model.joint(n).dofadr[0] for n in LEG_NAMES]
+        self.arm_qpos_ids = [self.model.joint(n).qposadr[0] for n in ARM_NAMES]
+        self.arm_dof_ids = [self.model.joint(n).dofadr[0] for n in ARM_NAMES]
+        self.base_rotation = np.eye(3)
+        self.base_lin_vel_b = np.zeros(3)
+        self.base_ang_vel_b = np.zeros(3)
+        self.base_pos_w = np.zeros(3)
+        # Validate policy contract and prewarm ONNX before creating any control publishers or timers.
+        self.policy = StandardBasePolicy(policy_dir=policy_dir, prewarm=True)
+        self.joint_limits = np.array([self.model.jnt_range[self.model.joint(n).id] for n in LEG_NAMES], dtype=float)
         # Match the author's deployment: virtual PD targets are limited by
         # torque, not clipped to the model's physical joint-position range.
         self.leg_target_limits = None
         standard_urdf = ROOT/'models/piper_limits.urdf'
         self.arm_limits = arm_limits_from_urdf(standard_urdf)
         self.arm_limit_source = str(standard_urdf.relative_to(ROOT))
-        self.get_logger().info('机械臂反馈限位使用标准版 Piper URDF；底盘策略仍为原 Piper L 训练模型')
-        self.torque = self.model.actuator_ctrlrange[:12, 1]*0.95
+        self.get_logger().info('使用标准版 PiPER 底盘策略：%s（schema=%s）；机械臂反馈限位使用标准版 Piper URDF' %
+                               (self.policy.policy_name, self.policy.schema))
+        # Look up actuator torque limits by name in DLS2 per-leg order (standard XML orders actuators by joint type).
+        self.torque = np.array([self.model.actuator_ctrlrange[self.model.actuator(n).id, 1] for n in LEG_NAMES],
+                               dtype=float)*0.95
         self.stream = output.open('w', buffering=1)
         self.stream.write(json.dumps({'kind':'start','arm_target_rad':None,
-            'policy':'arm_moving_clock','stand_PD':[60,5],'policy_PD':[self.policy_kp,self.policy_kd],
+            'policy':self.policy.policy_name,'policy_schema':self.policy.schema,
+            'policy_dir':str(self.policy.policy_dir),'model_xml':str(self.scene_xml),
+            'command_dims':5,'stand_PD':[60,5],'policy_PD':[self.policy_kp,self.policy_kd],
             'leg_target_limit':'original_pd_torque_only',
             'arm_limit_source':self.arm_limit_source,'arm_limits_rad':self.arm_limits.tolist(),
             'arm_observation_source':'can_joint_feedback','hardware_validated':False})+'\n')
@@ -84,6 +96,7 @@ class PolicyController(Node):
         self.create_subscription(BlindState,'/blind_state',lambda m:self.receive('blind',m),1)
         self.create_subscription(JointState,'/follower/feedback/joint_states',self.on_arm,1)
         self.create_subscription(Bool,'/locopilot/hal_active',self.on_hal,1)
+        self.create_subscription(Float64MultiArray,'/locopilot/cmd_5d',self.on_cmd_5d,1)
         self.api_pub = self.create_publisher(Request,'/api/motion_switcher/request',1)
         self.create_subscription(Response,'/api/motion_switcher/response',self.on_response,1)
         self.leg_pub = self.create_publisher(TrajectoryGenerator,'/trajectory_generator',1)
@@ -129,6 +142,15 @@ class PolicyController(Node):
     def on_hal(self,msg):
         self.hal_active = msg.data
         self.receipts['hal'] = time.monotonic()
+
+    def on_cmd_5d(self,msg):
+        try:
+            cmd = validate_command_5d(msg.data)
+        except ValueError as exc:
+            self.get_logger().warning('忽略无效五维底盘指令：'+str(exc))
+            return
+        self.ext_cmd = np.clip(cmd, self.policy.command_low, self.policy.command_high)
+        self.ext_cmd_at = time.monotonic()
 
     def call_service(self,client,value,label):
         if not client.service_is_ready():
@@ -180,12 +202,14 @@ class PolicyController(Node):
         vector(self.base.velocity.linear,3); vector(self.base.velocity.angular,3)
         self.data.qpos[:3] = self.base.pose.position
         self.data.qpos[3:7] = np.roll(quat,1)
-        self.data.qpos[7:19] = legs; self.data.qpos[19:25] = q
+        self.data.qpos[self.leg_qpos_ids] = legs
+        self.data.qpos[self.arm_qpos_ids] = q
         self.data.qvel[:3] = self.base.velocity.linear
         self.data.qvel[3:6] = self.base.velocity.angular
-        self.data.qvel[6:18] = speeds
-        self.data.qvel[18:24] = dq
-        mujoco.mj_forward(self.model,self.data)
+        self.data.qvel[self.leg_dof_ids] = speeds
+        self.data.qvel[self.arm_dof_ids] = dq
+        (self.base_rotation, self.base_lin_vel_b,
+         self.base_ang_vel_b, self.base_pos_w) = refresh_base_state(self.model,self.data,self.base_id)
         if ((q < self.arm_limits[:,0]-0.02).any() or (q > self.arm_limits[:,1]+0.02).any()):
             raise ValueError('机械臂位置超出标准版 Piper 范围')
         if ((legs < self.joint_limits[:,0]-0.02).any() or (legs > self.joint_limits[:,1]+0.02).any()):
@@ -200,16 +224,31 @@ class PolicyController(Node):
         msg.kp = [float(kp)]*12; msg.kd = [float(kd)]*12
         self.leg_pub.publish(msg)
 
-    def infer(self):
-        ref_lin,ref_ang = mujoco_utils.target_base_vel(self.data,np.r_[self.command[:2],0.0],self.command[2],frame='world')
-        return self.policy.compute_control(
-            base_pos=self.data.qpos[:3].copy(),base_ori_euler_xyz=mujoco_utils.base_ori_euler_xyz(self.data),
-            base_quat_wxyz=self.data.qpos[3:7].copy(),base_lin_vel=mujoco_utils.base_lin_vel(self.data,'base'),
-            base_ang_vel=mujoco_utils.base_ang_vel(self.data,'base'),
-            heading_orientation_SO3=mujoco_utils.heading_orientation_SO3(self.data),
-            joints_pos_leg=self.data.qpos[7:19].copy(),joints_vel_leg=self.data.qvel[6:18].copy(),
-            ref_base_lin_vel=ref_lin,ref_base_ang_vel=ref_ang,ref_pose_command=np.zeros(2),
-            joints_pos_arm=self.data.qpos[19:25].copy())
+    def desired_command(self, now):
+        if self.life.paused or (self.keys & B):
+            return np.zeros(5), True
+        if not neutral(self.axes):
+            return np.array([self.axes[1]*0.2, self.axes[0]*0.15, self.axes[2]*0.3, 0.0, 0.0]), False
+        if self.ext_cmd is not None and (now - self.ext_cmd_at) < 0.25:
+            return self.ext_cmd.copy(), False
+        return np.zeros(5), False
+
+    def infer(self, now, q, legs, speeds):
+        desired, stop_velocity = self.desired_command(now)
+        gravity_b = self.base_rotation.T @ np.array([0.0, 0.0, -1.0])
+        target = self.policy.step(
+            linear_b=self.base_lin_vel_b,
+            angular_b=self.base_ang_vel_b,
+            gravity_b=gravity_b,
+            target_cmd_5d=desired,
+            legs_dls2=legs,
+            leg_vel_dls2=speeds,
+            arm_pos=q,
+            dt=self.policy.control_dt,
+            stop_velocity=stop_velocity,
+        )
+        self.command = self.policy.ramped_cmd.copy()
+        return target
 
     def tick(self):
         now=time.monotonic()
@@ -239,8 +278,8 @@ class PolicyController(Node):
                     self.get_logger().info('正在释放 Go2 原控制器，接管后站立，再等待人工启动策略')
                     continue
                 elif event=='rl' and self.life.phase=='READY' and neutral(self.axes):
-                    self.policy._observation_history.fill(0); self.policy.past_rl_actions.fill(0)
-                    self.policy.phase_signal=np.array([0.,0.5,0.5,0.])
+                    self.policy.reset()
+                    self.command=np.zeros(5)
                     self.life.action(event,True)
                 else:
                     self.life.action(event,neutral(self.axes))
@@ -322,13 +361,11 @@ class PolicyController(Node):
             elif phase=='READY':
                 self.publish_legs(clamp_leg_target(self.policy.default_joint_pos_leg,legs,speeds,60,5,self.torque,self.leg_target_limits),60,5)
             elif phase=='POLICY':
-                desired=np.array([self.axes[1]*0.2,self.axes[0]*0.15,self.axes[2]*0.3])
-                self.command=np.zeros(3) if self.life.paused or self.keys&B else 0.7*self.command+0.3*desired
-                target=clamp_leg_target(self.infer(),legs,speeds,self.policy_kp,self.policy_kd,self.torque,self.leg_target_limits)
+                target=clamp_leg_target(self.infer(now,q,legs,speeds),legs,speeds,self.policy_kp,self.policy_kd,self.torque,self.leg_target_limits)
                 self.publish_legs(target,self.policy_kp,self.policy_kd)
                 self.stream.write(json.dumps({'kind':'policy','at':now,'command':self.command.tolist(),
                     'arm_q':q.tolist(),'leg_target':target.tolist(),
-                    'observation':self.policy._observation_history.flatten().tolist()})+'\n')
+                    'observation':self.policy.history.flatten().tolist()})+'\n')
             if self.last_phase!=self.life.phase:
                 self.get_logger().info('阶段：'+{'WAIT':'等待','RELEASE':'释放原控制器','STAND':'插值站立','READY':'站立待命，按 Y 启动策略','POLICY':'强化学习策略运行','FAULT':'故障'}.get(self.life.phase,self.life.phase))
                 self.stream.write(json.dumps({'kind':'phase','at':now,'phase':self.life.phase})+'\n')
@@ -350,6 +387,7 @@ class PolicyController(Node):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--output',type=Path,default=ROOT/'runtime/logs/base'/('policy_%s.jsonl'%time.strftime('%Y%m%d_%H%M%S')))
+    parser.add_argument('--policy',type=Path,default=DEFAULT_POLICY_DIR)
     parser.add_argument('--policy-kp', type=float, default=20.0)
     parser.add_argument('--policy-kd', type=float, default=1.5)
     parser.add_argument('--lock-fd',type=int)
@@ -369,7 +407,7 @@ def main():
     exiting=[False]
     def stop(signum,frame):exiting[0]=True
     signal.signal(signal.SIGINT,stop);signal.signal(signal.SIGTERM,stop)
-    node=PolicyController(args.output,args.peer_pid,args.policy_kp,args.policy_kd)
+    node=PolicyController(args.output,args.peer_pid,args.policy_kp,args.policy_kd,policy_dir=args.policy)
     print('遥控操作：L1 准备；Y 启动/恢复策略；B 速度归零；L2 或 R2 停止。Ctrl+C 退出程序。', flush=True)
     try:
         while rclpy.ok() and not exiting[0]:

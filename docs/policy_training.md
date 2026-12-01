@@ -1,6 +1,6 @@
 # 底盘策略训练与部署
 
-当前标准 PiPER 训练的唯一操作说明是 [训练子项目 README](../third_party/locomotion_policy/README.md)，包含机器人资产生成、碰撞与臂轨迹、Flat/Rough 训练、验证、导出和 MuJoCo sim2sim。
+当前标准 PiPER 训练与完整 sim2sim 操作说明位于独立训练仓库 [WM4N-Group/go2-piper-RL-Sim2Sim2Real (`zyh`)](https://github.com/WM4N-Group/go2-piper-RL-Sim2Sim2Real/tree/zyh)（包含机器人资产生成、碰撞与臂轨迹、Flat/Rough 训练、验证、导出和 MuJoCo/Isaac Lab sim2sim）。本仓库的 `third_party/locomotion_policy/` 仅保留真机部署所需的契约校验与 MuJoCo 运动学模型文件。
 
 本次重构已替换旧训练环境，旧 `Locomomanipulation-Go2-*` 任务名不再注册。新任务为：
 
@@ -11,9 +11,13 @@
 
 ## 与当前真机入口的关系
 
-`models/policies/arm_moving_clock` 是保留的 Piper L 旧权重，仍供 `locomotion/base_controller.py` 使用。其推理封装、旧 MuJoCo 模型和网格是现有真机入口的依赖，清理时保留。新权重不能直接覆盖旧目录，需要接入新策略契约、标准 PiPER 模型和五维外部指令。
+当前默认真机入口（`locomotion/run_base.py` 与 `locomotion/base_controller.py`）已通过 `locomotion/policy_adapter.py` 切换至标准 PiPER 策略 `models/policies/go2_piper_hip095`（同步自 `WM4N-Group/go2-piper-RL-Sim2Sim2Real` 的 `zyh` 分支 commit `58614567b2467559aaddd147713a99074e065c5f`）：
 
-新训练没有在当前环境执行 PPO。已完成的本地数值／MuJoCo 检查与待完成的 Isaac 验收边界，见训练 README 的验证状态。
+- 策略契约：`go2-standard-piper-legacy7999-timing-com-height-v5`（严格按 `policy_contract.json` 校验模型哈希与观测/动作 ABI）。
+- 运动学与观测适配：使用 `third_party/locomotion_policy/sim2sim/assets/scene_flat.xml` 与 `refresh_base_state()` 计算基座刚体质心系线速度（`root_rigid_body_com_in_base_link_axes`），自动完成 DLS2 分腿序与策略分关节序的双向重排、按执行器名映射力矩上限、以及五维指令限速（`[vx, vy, wz, pitch, height_offset]`）。
+- 验证边界：ONNX/JIT 导出最大误差 `4.29e-6`，MuJoCo 平地 10 项测试全部通过（10/10）；MuJoCo Rough 地形测试在第 13.2 s 存在 `FR_calf` 接触；真机尚未完成实车验收，建议首次真机测试在平地低速逐步验证。
+
+旧版 Piper L 权重目录（`arm_moving_clock` / `arm_fixed`）已从 `models/policies/` 移除。
 
 ## 上游来源
 

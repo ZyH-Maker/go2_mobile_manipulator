@@ -25,6 +25,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from ament_index_python.packages import get_package_prefix
 from sensor_msgs.msg import JointState
+from std_msgs.msg import Float64MultiArray
 from unitree_go.msg import LowCmd,LowState
 from unitree_api.msg import Request,Response
 from dls2_interface.msg import BaseState
@@ -48,6 +49,8 @@ def main():
     low_pub=fake.create_publisher(LowState,'/lowstate',qos_profile_sensor_data)
     base_pub=fake.create_publisher(BaseState,'/base_state',1)
     arm_pub=fake.create_publisher(JointState,'/follower/feedback/joint_states',1)
+    cmd5_pub=fake.create_publisher(Float64MultiArray,'/locopilot/cmd_5d',1)
+    np.testing.assert_allclose(node.torque, np.tile([23.7, 23.7, 45.43], 4)*0.95, atol=1e-6)
     low_commands=deque(maxlen=4);requests=[]
     # Synthetic Sport packets use the default header; only retain HAL output.
     fake.create_subscription(LowCmd,'/lowcmd',lambda m:low_commands.append(m) if list(m.head)==[0xFE,0xEF] else None,1)
@@ -155,7 +158,7 @@ def main():
             checks.append('Final Sport LowCmd immediately before release does not reject HAL activation or add a 0.5 s wait')
         until('READY',12)
         if stand_offset:
-            assert .19 < max(abs(node.data.qpos[7:19]-node.policy.default_joint_pos_leg)) < .20
+            assert .19 < max(abs(node.data.qpos[node.leg_qpos_ids]-node.policy.default_joint_pos_leg)) < .20
             assert time.monotonic()-node.started >= 5.5
             checks.append('0.198 rad standing error reaches READY after interpolation and dwell under legg 0.30 rad threshold; policy still requires manual start')
             # End the standing-error scenario before the separate policy
@@ -170,12 +173,15 @@ def main():
         assert all(m.kp==30 and m.kd==2 for m in low_commands[-1].motor_cmd[:12])
         checks.append('Custom policy PD 30/2 reaches all 12 motors; READY retains standing PD 60/5')
         assert node.policy._observation_history.shape==(5,60)
-        assert np.allclose(node.policy._observation_history[-1,-6:],np.array(arm.position)-node.policy.default_joint_pos_arm)
-        checks.append('Nonzero real arm positions enter ONNX observations; release/check/stand/policy succeeds without arm enables or targets')
+        assert np.allclose(node.policy._observation_history[-1,-6:],np.array(arm.position)-node.policy.arm_observation_reference)
+        cmd5_msg=Float64MultiArray();cmd5_msg.data=[0.1,0.0,0.0,0.1,-0.02]
+        cmd5_pub.publish(cmd5_msg);pump(.12)
+        assert node.command.shape==(5,) and node.command[0] > 0.0 and node.command[3] > 0.0 and node.command[4] < 0.0
+        checks.append('Nonzero real arm positions and 5D external commands enter standard-PiPER ONNX observations')
         if use_arm_executor:
             arm.position[0]+=.01;pump(.15)
             np.testing.assert_allclose(node.policy._observation_history[-1,-6:],
-                np.array(arm.position)-node.policy.default_joint_pos_arm,atol=2e-5)
+                np.array(arm.position)-node.policy.arm_observation_reference,atol=2e-5)
             for method in ('JointCtrl','ModeCtrl','EnablePiper','MotionCtrl_1'):
                 getattr(arm_robot,method).assert_not_called()
             checks.append('Independent executor actual CAN decoding reaches real ONNX, updates live, and sends no arm motor commands in monitor mode')

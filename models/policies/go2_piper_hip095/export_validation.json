@@ -1,0 +1,7 @@
+{
+  "schema": "go2-standard-piper-legacy7999-timing-com-height-v5",
+  "samples": 64,
+  "max_abs_jit_onnx": 4.291534423828125e-06,
+  "passed": true,
+  "note": "Numerical export validation only, not locomotion capability"
+}

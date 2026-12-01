@@ -7,6 +7,10 @@ import numpy as np
 ARM_NAMES = ['joint%d' % i for i in range(1, 7)]
 LEG_NAMES = ['%s_%s_joint' % (leg, joint) for leg in ['FL', 'FR', 'RL', 'RR']
              for joint in ['hip', 'thigh', 'calf']]
+POLICY_LEG_NAMES = tuple('%s_%s_joint' % (leg, joint) for joint in ['hip', 'thigh', 'calf']
+                         for leg in ['FL', 'FR', 'RL', 'RR'])
+DLS2_TO_POLICY = tuple(LEG_NAMES.index(name) for name in POLICY_LEG_NAMES)
+POLICY_TO_DLS2 = tuple(POLICY_LEG_NAMES.index(name) for name in LEG_NAMES)
 L1, Y, B, L2, R2 = 2, 2048, 512, 32, 16
 
 
@@ -31,6 +35,21 @@ def vector(value, size):
     if value.shape != (size,) or not np.isfinite(value).all():
         raise ValueError('需要长度为 %d 的有限数值向量' % size)
     return value
+
+
+def legs_dls2_to_policy(values):
+    """Reorder 12 leg joints from DLS2 per-leg order to policy joint-type order."""
+    return vector(values, 12)[list(DLS2_TO_POLICY)]
+
+
+def legs_policy_to_dls2(values):
+    """Reorder 12 leg joints from policy joint-type order back to DLS2 per-leg order."""
+    return vector(values, 12)[list(POLICY_TO_DLS2)]
+
+
+def validate_command_5d(values):
+    """Validate a finite 5D base command [vx, vy, wz, pitch, height_offset]."""
+    return vector(values, 5)
 
 
 def named_arm(names, positions, velocities):
