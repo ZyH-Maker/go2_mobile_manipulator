@@ -1,3 +1,4 @@
+import math
 import struct
 import unittest
 from pathlib import Path
@@ -36,6 +37,8 @@ class Contracts(unittest.TestCase):
 
     def test_acknowledgements_pause_and_latched_fault(self):
         s=Lifecycle();s.action('rl');self.assertEqual(s.phase,'WAIT')
+        # Native Sport stand/lie uses L2+A while WAIT is read-only; stop must not fault WAIT.
+        s.action('stop');self.assertEqual(s.phase,'WAIT')
         s.action('prepare',False);self.assertEqual(s.phase,'WAIT')
         for event,phase in [('prepare','RELEASE'),('lowlevel_confirmed','STAND'),
                             ('stand_ready','READY'),('rl','POLICY')]:
@@ -44,16 +47,85 @@ class Contracts(unittest.TestCase):
         s.action('rl',False);self.assertTrue(s.paused)
         s.action('rl');self.assertFalse(s.paused)
         s.fault('lost');s.action('prepare');self.assertEqual(s.phase,'FAULT')
+        s.action('stop');self.assertEqual(s.phase,'FAULT');self.assertEqual(s.reason,'lost')
+        for active_phase in ('RELEASE','STAND','READY','POLICY'):
+            t=Lifecycle();t.phase=active_phase;t.action('stop')
+            self.assertEqual(t.phase,'FAULT');self.assertEqual(t.reason,'操作者停止')
 
     def test_remote_and_feedback_timeout(self):
         packet=bytearray(40);packet[:2]=b'\x55\x51'
-        struct.pack_into('<H',packet,2,L2|R2)
+        struct.pack_into('<H',packet,2,L2|R2|START)
         struct.pack_into('<5f',packet,4,.2,.3,0,0,.4)
-        keys,axes=remote(packet);self.assertTrue(keys&L2 and keys&R2)
+        keys,axes=remote(packet);self.assertTrue(keys&L2 and keys&R2 and keys&START)
         np.testing.assert_allclose(axes,[.2,.4,.3])
         with self.assertRaises(ValueError):remote(bytes(40))
         check_feedback(10,[9.95])
         with self.assertRaises(ValueError):check_feedback(10,[9.8])
+
+    def test_roll_pitch_from_wxyz(self):
+        r,p=roll_pitch_from_wxyz([1.,0.,0.,0.])
+        self.assertAlmostEqual(r,0.0,places=6);self.assertAlmostEqual(p,0.0,places=6)
+        ang=math.radians(35.0)
+        r,p=roll_pitch_from_wxyz([math.cos(ang/2),math.sin(ang/2),0.,0.])
+        self.assertAlmostEqual(r,ang,places=6);self.assertAlmostEqual(p,0.0,places=6)
+        r,p=roll_pitch_from_wxyz([math.cos(ang/2),0.,math.sin(ang/2),0.])
+        self.assertAlmostEqual(r,0.0,places=6);self.assertAlmostEqual(p,ang,places=6)
+        for bad in ([0.,0.,0.,0.],[float('nan'),0.,0.,1.],[1.,0.,0.]):
+            with self.assertRaises(ValueError):roll_pitch_from_wxyz(bad)
+
+    def test_sport_restore_guard_five_gates_and_hold_reset(self):
+        guard=SportRestoreGuard(hold_seconds=1.5)
+        level=[1.,0.,0.,0.]
+        tilted=[math.cos(math.radians(35.0)/2),math.sin(math.radians(35.0)/2),0.,0.]
+        still=np.zeros(12)
+        moving=np.zeros(12);moving[3]=0.6
+        zeros=np.zeros(3)
+
+        # Gate 1: must be in FAULT
+        ok,status,_=guard.update(1.0,'WAIT',START,zeros,level,still,0.01,0.01)
+        self.assertFalse(ok);self.assertEqual(status,'not_fault')
+
+        # Idle when START not held
+        ok,status,_=guard.update(1.0,'FAULT',0,zeros,level,still,0.01,0.01)
+        self.assertFalse(ok);self.assertEqual(status,'idle')
+
+        # Start holding at t=10.0
+        ok,status,elapsed=guard.update(10.0,'FAULT',START,zeros,level,still,0.01,0.01)
+        self.assertFalse(ok);self.assertEqual(status,'holding');self.assertAlmostEqual(elapsed,0.0)
+        ok,status,elapsed=guard.update(11.0,'FAULT',START,zeros,level,still,0.01,0.01)
+        self.assertFalse(ok);self.assertEqual(status,'holding');self.assertAlmostEqual(elapsed,1.0)
+
+        # Gate 2: L2/R2 or non-neutral sticks cancel hold
+        ok,status,_=guard.update(11.2,'FAULT',START|L2,zeros,level,still,0.01,0.01)
+        self.assertFalse(ok);self.assertEqual(status,'stop_pressed');self.assertIsNone(guard.hold_since)
+        ok,status,_=guard.update(11.3,'FAULT',START,[0.2,0.,0.],level,still,0.01,0.01)
+        self.assertFalse(ok);self.assertEqual(status,'sticks_not_neutral')
+
+        # Gate 3: tilted body (>30 deg) rejects
+        ok,status,_=guard.update(11.4,'FAULT',START,zeros,tilted,still,0.01,0.01)
+        self.assertFalse(ok);self.assertEqual(status,'tilted')
+
+        # Gate 4: moving legs (>=0.5 rad/s) reject
+        ok,status,_=guard.update(11.5,'FAULT',START,zeros,level,moving,0.01,0.01)
+        self.assertFalse(ok);self.assertEqual(status,'legs_moving')
+
+        # Stale feedback rejects
+        ok,status,_=guard.update(11.6,'FAULT',START,zeros,level,still,0.2,0.01)
+        self.assertFalse(ok);self.assertEqual(status,'lowstate_stale')
+        ok,status,_=guard.update(11.7,'FAULT',START,zeros,level,still,0.01,0.2)
+        self.assertFalse(ok);self.assertEqual(status,'remote_stale')
+
+        # Gate 5: continuous 1.5 s hold triggers; releasing midway resets
+        ok,status,_=guard.update(20.0,'FAULT',START,zeros,level,still,0.01,0.01)
+        self.assertFalse(ok);self.assertEqual(status,'holding')
+        ok,status,_=guard.update(21.4,'FAULT',START,zeros,level,still,0.01,0.01)
+        self.assertFalse(ok);self.assertEqual(status,'holding')
+        ok,status,_=guard.update(21.45,'FAULT',0,zeros,level,still,0.01,0.01)
+        self.assertFalse(ok);self.assertEqual(status,'idle');self.assertIsNone(guard.hold_since)
+        ok,status,_=guard.update(30.0,'FAULT',START,zeros,level,still,0.01,0.01)
+        self.assertFalse(ok);self.assertEqual(status,'holding')
+        ok,status,elapsed=guard.update(31.5,'FAULT',START,zeros,level,still,0.01,0.01)
+        self.assertTrue(ok);self.assertEqual(status,'triggered');self.assertGreaterEqual(elapsed,1.5)
 
     def test_original_torque_clip_without_model_gate(self):
         q=np.ones(12)*4;dq=np.ones(12);torque=np.ones(12)*10

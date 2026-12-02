@@ -76,7 +76,17 @@ python /workspace/go2_mobile_manipulator/locomotion/run_base.py --interface eth1
 
 先完成机械臂接管/恢复，再按遥控 L1 准备 Go2；五秒插值站立并到 READY 后，Y 启动策略。B 速度命令归零、策略继续，摇杆回中后 Y 恢复；L2/R2 停止底盘并锁定。准备 PD 60/5；默认策略 PD 20/1.5，可用 `--policy-kp` / `--policy-kd` / `--policy` 指定。除遥控器三轴速度外，也支持通过 `/locopilot/cmd_5d`（`std_msgs/Float64MultiArray`，`[vx, vy, wz, pitch, height_offset]`，带 `0.25 s` 超时保护）下发五维外部指令，遥控器摇杆与 B/L2/R2 始终拥有最高优先级。
 
-机械臂与底盘的停止独立。底盘程序只读真实机械臂角度，不切换机械臂模式、不发送机械臂目标。底盘接管后拒绝机械臂重新复位/使能，普通轨迹继续可用。底盘停止不自动恢复 Sport。
+机械臂与底盘的停止独立。底盘程序只读真实机械臂角度，不切换机械臂模式、不发送机械臂目标。底盘接管后拒绝机械臂重新复位/使能，普通轨迹继续可用。底盘停止进入阻尼锁定（`kp=0, kd=2`），**不会自动恢复 Sport**。
+
+### 急停/故障后安全恢复原生 Sport（免重启机器狗）
+
+- **方式 A（遥控器一键恢复并退出）**：在 `FAULT` 阻尼锁定时，先人工确认机械臂安全并将机器狗四腿放平静止，随后**摇杆回中 + 长按宇树遥控器 `Start` 键 1.5 秒**。程序会同时校验 5 项安全门禁（处于 `FAULT`、摇杆回中且未按 `L2/R2`、机身倾角 `|roll| < 30°` 且 `|pitch| < 30°`、腿部静止 `max|dq| < 0.5 rad/s`、连续按住满 1.5 秒）；通过后 `run_base.py` 自动停止 `managed_go2_hal`（确保 `/lowcmd` 归零）、调用 `restore_sport.py` 恢复原生 Sport（`normal`，**不自动发站立指令**），随后**自动干净退出**。退出后整台狗完全交还宇树原装遥控器（可用 `L2+A` 站起/趴下及所有原生控制，不会在后台误触 `L1`）；需要再次跑 RL 策略时重新启动 `run_base.py` 即可（只读 `WAIT` 阶段也不拦截 `L2`，启动前或等待时均可先用 `L2+A` 站起）。
+- **方式 B（命令行手动恢复）**：若 `run_base.py` 已退出，确认无任何 `/lowcmd` 发布者、机器狗放平且机械臂无干涉后执行：
+
+```bash
+source /workspace/go2_mobile_manipulator/env.sh
+python /workspace/go2_mobile_manipulator/locomotion/restore_sport.py --interface eth1
+```
 
 ## 控制器和相机扩展
 

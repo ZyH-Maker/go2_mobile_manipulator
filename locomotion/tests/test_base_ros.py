@@ -29,7 +29,7 @@ from std_msgs.msg import Float64MultiArray
 from unitree_go.msg import LowCmd,LowState
 from unitree_api.msg import Request,Response
 from dls2_interface.msg import BaseState
-from base_core import ARM_NAMES, L2
+from base_core import ARM_NAMES, L2, START
 from base_controller import PolicyController,ROOT
 
 
@@ -41,7 +41,7 @@ def main():
     temp=Path(tempfile.mkdtemp(prefix='locopilot_test_'))
     log=(temp/'hal.log').open('w')
     executor=SingleThreadedExecutor()
-    fake=Node('synthetic_hardware');node=PolicyController(temp/'control.jsonl',policy_kp=30.,policy_kd=2.)
+    fake=Node('synthetic_hardware');node=PolicyController(temp/'control.jsonl',policy_kp=30.,policy_kd=2.,restore_hold_s=0.3)
     hal_command=[str(Path(get_package_prefix('go2_hal'))/'bin/managed_go2_hal')]
     hal=subprocess.Popen(hal_command,stdout=log,stderr=subprocess.STDOUT)
     for n in [fake,node]:
@@ -138,7 +138,11 @@ def main():
         assert not requests and not low_commands
         raw.wireless_remote[0]=0x55;raw.wireless_remote[1]=0x51;pump(.1)
         assert node.life.phase=='WAIT' and 'remote' in node.receipts
-        checks.append('All-zero remote in WAIT blocks readiness without latching fault; valid remote recovers readiness')
+        # Pressing L2 in WAIT (e.g. native Sport L2+A stand-up) must not latch FAULT.
+        l2_packet=bytearray(raw.wireless_remote);struct.pack_into('<H',l2_packet,2,L2);raw.wireless_remote=list(l2_packet);pump(.1)
+        assert node.life.phase=='WAIT' and not requests and not low_commands
+        struct.pack_into('<H',l2_packet,2,0);raw.wireless_remote=list(l2_packet);pump(.05)
+        checks.append('All-zero remote and native L2 in WAIT do not latch fault; valid remote recovers readiness')
 
         assert node.count_publishers('/lowcmd')==2
         # An unavailable prerequisite must not latch a fault or release Sport.
@@ -189,6 +193,15 @@ def main():
         checks.append('Arm feedback loss latches leg damping; no arm commands during fault')
         assert node.life.phase=='FAULT' and not node.hal_active
         assert all(m.kp==0 and m.kd==2 for m in low_commands[-1].motor_cmd[:12])
+        # Holding START in FAULT is blocked while tilted (>30 deg), and triggers once level and stationary.
+        start_packet=bytearray(raw.wireless_remote);struct.pack_into('<H',start_packet,2,START);raw.wireless_remote=list(start_packet)
+        raw.imu_state.quaternion=[float(np.cos(np.deg2rad(40)/2)),float(np.sin(np.deg2rad(40)/2)),0.,0.]
+        pump(.45)
+        assert not node.restore_requested
+        raw.imu_state.quaternion=[1.,0.,0.,0.]
+        pump(.45)
+        assert node.restore_requested
+        checks.append('Remote START hold in FAULT enforces tilt gate and requests safe Sport restore once level and still')
         result={'passed':True,'checks':checks,'scope':'loopback synthetic hardware; real ONNX and managed HAL, no physical commands'}
         report='arm_readonly_integration.json'
         if stand_offset:report='arm_stand_legg_threshold_integration.json'

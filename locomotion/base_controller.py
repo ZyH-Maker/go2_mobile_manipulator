@@ -25,7 +25,8 @@ from unitree_api.msg import Request, Response
 from dls2_interface.msg import BaseState, BlindState, TrajectoryGenerator
 
 
-from base_core import (ARM_NAMES, LEG_NAMES, L1, Y, B, L2, R2, Lifecycle,
+from base_core import (ARM_NAMES, LEG_NAMES, L1, Y, B, L2, R2, START,
+                       RESTORE_SPORT_EXIT_CODE, Lifecycle, SportRestoreGuard,
                        vector, named_arm, remote, neutral, validate_command_5d,
                        check_feedback, clamp_leg_target, arm_limits_from_urdf, validate_policy_pd)
 from policy_adapter import DEFAULT_POLICY_DIR, DEFAULT_SCENE_XML, ROOT, StandardBasePolicy
@@ -33,10 +34,14 @@ from mujoco_state import refresh_base_state
 
 
 class PolicyController(Node):
-    def __init__(self, output, peer_pids=(), policy_kp=20.0, policy_kd=1.5, policy_dir=DEFAULT_POLICY_DIR):
+    def __init__(self, output, peer_pids=(), policy_kp=20.0, policy_kd=1.5,
+                 policy_dir=DEFAULT_POLICY_DIR, restore_hold_s=1.5):
         self.policy_kp, self.policy_kd = validate_policy_pd(policy_kp, policy_kd)
         super().__init__('locopilot_policy')
         self.life = Lifecycle()
+        self.restore_guard = SportRestoreGuard(hold_seconds=restore_hold_s)
+        self.restore_requested = False
+        self.restore_report_at = 0.0
         self.peer_pids = peer_pids
         self.hal_ack = False
         self.release_confirmed = False
@@ -130,7 +135,7 @@ class PolicyController(Node):
             return
         self.receipts['remote']=time.monotonic()
         self.keys,self.axes = keys,axes
-        if keys & (L2|R2):
+        if (keys & (L2|R2)) and self.life.phase not in ('WAIT','FAULT'):
             self.events.put('stop')
         if self.old_keys is not None:
             edges = keys & ~self.old_keys
@@ -295,6 +300,8 @@ class PolicyController(Node):
                 return
             if self.life.phase=='FAULT':
                 self.stop_outputs()
+                if not self.restore_requested:
+                    self._check_sport_restore(now)
                 return
             for pid in self.peer_pids:
                 try:
@@ -373,10 +380,64 @@ class PolicyController(Node):
         except Exception as exc:
             self.life.fault(exc);self.get_logger().error(str(exc));self.stop_outputs()
 
+    def _check_sport_restore(self, now):
+        quat_wxyz = None
+        leg_dq = None
+        if self.raw is not None:
+            imu = getattr(self.raw, 'imu_state', None)
+            if imu is not None:
+                quat_wxyz = getattr(imu, 'quaternion', None)
+            motors = getattr(self.raw, 'motor_state', None)
+            if motors is not None and len(motors) >= 12:
+                leg_dq = [m.dq for m in motors[:12]]
+        raw_age = now - self.receipts.get('raw', -float('inf'))
+        remote_age = now - self.receipts.get('remote', -float('inf'))
+        triggered, status, elapsed = self.restore_guard.update(
+            now, self.life.phase, self.keys, self.axes, quat_wxyz, leg_dq, raw_age, remote_age
+        )
+        if triggered:
+            self.restore_requested = True
+            self.get_logger().info(
+                '已满足全部安全条件并长按 Start 满 %.1f 秒，正在退出以停止 HAL 并恢复原生 Sport 模式...'
+                % self.restore_guard.hold_seconds
+            )
+            self.stream.write(json.dumps({
+                'kind': 'restore_sport_requested',
+                'at': now,
+                'reason': self.life.reason,
+            }) + '\n')
+            return
+        if status != 'idle' and now - self.restore_report_at >= 0.5:
+            self.restore_report_at = now
+            messages = {
+                'holding': '检测到长按 Start，请保持摇杆回中与机身静止（%.1f / %.1f 秒）...' % (
+                    elapsed, self.restore_guard.hold_seconds
+                ),
+                'stop_pressed': '恢复 Sport 被阻止：请先松开 L2/R2',
+                'sticks_not_neutral': '恢复 Sport 被阻止：请先将摇杆回中',
+                'tilted': '恢复 Sport 被阻止：机身倾角超过 30°，请先将机器狗放平',
+                'legs_moving': '恢复 Sport 被阻止：腿部仍在运动，请待静止后再试',
+                'lowstate_stale': '恢复 Sport 被阻止：/lowstate 反馈超时',
+                'imu_invalid': '恢复 Sport 被阻止：IMU 姿态四元数无效',
+                'leg_dq_invalid': '恢复 Sport 被阻止：腿部关节速度反馈无效',
+                'remote_stale': '恢复 Sport 被阻止：遥控器反馈超时或无效',
+                'axes_invalid': '恢复 Sport 被阻止：遥控器摇杆数据无效',
+            }
+            text = messages.get(status)
+            if text:
+                if status == 'holding':
+                    self.get_logger().info(text)
+                else:
+                    self.get_logger().warning(text)
+
     def stop_outputs(self):
         # No low-level publication ever occurred if the bridge was never armed.
         if self.last_phase != 'FAULT':
-            self.get_logger().error('故障已锁定：'+self.life.reason+'；需要退出并重新启动')
+            self.get_logger().error(
+                '故障已锁定：' + self.life.reason +
+                '；确认机身放平与机械臂安全后，摇杆回中并长按 Start 键 %.1f 秒可恢复原生 Sport 并退出，或按 Ctrl+C 直接退出'
+                % self.restore_guard.hold_seconds
+            )
             self.last_phase = 'FAULT'
         if not self.fault_stop_sent and self.stop_hal.service_is_ready():
             req=SetBool.Request();req.data=False;self.stop_hal.call_async(req)
@@ -408,16 +469,19 @@ def main():
     def stop(signum,frame):exiting[0]=True
     signal.signal(signal.SIGINT,stop);signal.signal(signal.SIGTERM,stop)
     node=PolicyController(args.output,args.peer_pid,args.policy_kp,args.policy_kd,policy_dir=args.policy)
-    print('遥控操作：L1 准备；Y 启动/恢复策略；B 速度归零；L2 或 R2 停止。Ctrl+C 退出程序。', flush=True)
+    print('遥控操作：L1 准备；Y 启动/恢复策略；B 速度归零；L2 或 R2 停止；故障后摇杆回中长按 Start 1.5 秒恢复原生 Sport 并退出。Ctrl+C 退出程序。', flush=True)
     try:
-        while rclpy.ok() and not exiting[0]:
+        while rclpy.ok() and not exiting[0] and not node.restore_requested:
             rclpy.spin_once(node,timeout_sec=0.02)
     finally:
-        node.life.fault('操作者退出')
-        until=time.monotonic()+1.0
-        while rclpy.ok() and time.monotonic()<until:rclpy.spin_once(node,timeout_sec=0.02)
+        if not node.restore_requested:
+            node.life.fault('操作者退出')
+            until=time.monotonic()+1.0
+            while rclpy.ok() and time.monotonic()<until:rclpy.spin_once(node,timeout_sec=0.02)
         node.stream.close();node.destroy_node()
         if rclpy.ok():rclpy.shutdown()
+    if node.restore_requested and not exiting[0]:
+        raise SystemExit(RESTORE_SPORT_EXIT_CODE)
 
 
 if __name__=='__main__':main()
