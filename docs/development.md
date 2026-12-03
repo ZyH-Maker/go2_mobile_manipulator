@@ -25,6 +25,12 @@ bash tools/test.sh
 - `locomotion/base_controller.py`：Go2 准备、站立、策略协调与故障态遥控长按 `Start` 恢复触发（纯 ONNX 运行时，不依赖 PyTorch）。
 - `locomotion/policy_adapter.py`：标准 PiPER 策略契约校验、关节序重排、步态时钟与五维指令限速。
 - `locomotion/base_core.py`：遥控、反馈契约、状态机、5 项 Sport 恢复安全门禁、关节重排与 PD 限幅。
+- `camera/depth_pipeline.py`：纯 NumPy 前向深度图预处理（无 PyTorch/OpenCV/ros2_numpy；对齐 `climb_skill` 58×87、`max=3.5 m`、`[-0.5, 0.5]` 与抗锯齿双三次缩放）。
+- `camera/depth_camera_node.py`：ROS 2 Foxy 深度发布节点（支持直连 `pyrealsense2` 滤波链与订阅 `realsense2_camera` 图像话题双模式）。
+- `skills/skill_base.py` / `nav_skill.py` / `climb_skill.py`：统一技能接口、`nav_skill`（ONNX）与 `climb_skill`（纯 ONNX `policy.onnx` + 显式 GRU `depth_latest.onnx`）适配器。
+- `skills/arm_bridge.py`：零 CAN 的机械臂 `JointTrajectory` 限速/限位平滑桥接器（兼容静态 `HOME_ARM` 与未来动态臂技能）。
+- `skills/skill_runner.py` / `skill_controller.py` / `run_skill.py`：单技能腿臂协调器、同时发腿+臂话题的 ROS 2 控制器与托管启动入口（无运行中切技能、无 `B` 键暂停，`climb` 深度超时安全停机）。
+- `tools/preflight.py`：统一中文交互式起飞前体检程序（不分技能，同时检查 Go2 底盘、PiPER 机械臂与前向深度相机，支持 `Enter` 接管、`R` 5° 内越界恢复、`S` 保存深度预览图；零 CAN 访问、零机械臂轨迹发布）。
 - `Dockerfile`：全新 Go2 / Jetson（ARM64 与 x86_64）的 ROS 2 Foxy 容器环境构建配方。
 - `third_party/`：保留的第三方实现，修改后需同步记录来源与变化。
 

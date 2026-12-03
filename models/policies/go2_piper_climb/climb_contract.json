@@ -1,0 +1,79 @@
+{
+  "schema": "go2-standard-piper-visual-stairs-climb-v1",
+  "robot": "Go2+standard-PiPER",
+  "vision": true,
+  "source_checkpoint": "Isaaclab_Parkour/logs/rsl_rl/go2_piper_stairs/2026-12-01_03-57-52_student_depth_corridor/model_9099.pt",
+  "teacher_checkpoint": "Isaaclab_Parkour/logs/rsl_rl/go2_piper_stairs/2026-11-29_15-55-58_straight_stop/model_6998.pt",
+  "deploy_files": {
+    "policy_jit": "policy.pt",
+    "policy_onnx": "policy.onnx",
+    "depth_encoder_jit": "depth_latest.pt",
+    "depth_encoder_onnx": "depth_latest.onnx",
+    "depth_encoder_onnx_io": {
+      "inputs": {
+        "depth_image": [1, 58, 87],
+        "proprioception": [1, 53],
+        "h_in": [1, 1, 512]
+      },
+      "outputs": {
+        "depth_latent_and_yaw": [1, 34],
+        "h_out": [1, 1, 512]
+      },
+      "opset_version": 11
+    },
+    "note": "Zero-PyTorch pure ONNX deployment uses policy.onnx + depth_latest.onnx with explicit GRU hidden state (h_in -> h_out) and pure-NumPy antialiased bicubic depth preprocessing."
+  },
+  "training_stairs_range": {
+    "step_height_m": [0.06, 0.20],
+    "num_steps": [5, 8],
+    "step_depth_m": [0.24, 0.36],
+    "stair_width_m": [2.4, 5.0],
+    "max_total_elevation_m": 1.60
+  },
+  "control": {
+    "dt": 0.005,
+    "decimation": 4,
+    "control_hz": 50,
+    "action_scale": 0.25,
+    "action_clip": 4.8,
+    "action_delay_steps": 1,
+    "cmd_vx_range": [0.30, 0.60],
+    "default_cmd_vx": 0.45,
+    "leg_pd": [20.0, 1.5],
+    "arm_pd": [200.0, 10.0],
+    "effort_limit_hip_thigh_calf": [23.7, 23.7, 45.43],
+    "velocity_limit_hip_thigh_calf": [30.1, 30.1, 15.7],
+    "desired_hip_offset_m": 0.095,
+    "top_landing_height_m": 0.30
+  },
+  "joint_order": {
+    "legs": [
+      "FL_hip_joint", "FR_hip_joint", "RL_hip_joint", "RR_hip_joint",
+      "FL_thigh_joint", "FR_thigh_joint", "RL_thigh_joint", "RR_thigh_joint",
+      "FL_calf_joint", "FR_calf_joint", "RL_calf_joint", "RR_calf_joint"
+    ],
+    "arms": ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"],
+    "feet": ["FL_foot", "FR_foot", "RL_foot", "RR_foot"],
+    "home_legs": [0.0, 0.0, 0.0, 0.0, 0.9, 0.9, 0.9, 0.9, -1.8, -1.8, -1.8, -1.8],
+    "home_arm": [0.0, 1.0, -1.2, 0.0, 0.2, 0.0]
+  },
+  "depth_camera": {
+    "mount_pos_base_m": [0.33, 0.0, 0.08],
+    "pitch_down_deg": 20.0,
+    "raw_hw": [60, 106],
+    "crop": "[:-2, 4:-4]",
+    "processed_hw": [58, 87],
+    "max_distance_m": 3.5,
+    "normalize": "depth / 3.5 - 0.5",
+    "update_hz": 10,
+    "lag_frames": 1
+  },
+  "validation": {
+    "jit_vs_onnx_policy_max_abs_err": 2.86e-6,
+    "jit_vs_onnx_depth_20step_max_abs_err": 2.98e-7,
+    "jit_vs_onnx_depth_20step_hidden_max_abs_err": 5.07e-7,
+    "jit_vs_onnx_skill_25step_max_leg_err_rad": 5.96e-7,
+    "mujoco_sim2sim_suite": "4/4 passed (10cm, 14cm@15deg, 16cm, 18cm x 6 steps; all topped & stopped dead still at +0.29m, yaw -3.0..+8.5deg)",
+    "mujoco_sim2sim_suite_onnx": "4/4 passed pure ONNX / zero PyTorch (10cm, 14cm@15deg, 16cm, 18cm x 6 steps; all topped & stopped at +0.29m, v<=0.01m/s)"
+  }
+}

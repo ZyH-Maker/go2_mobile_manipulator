@@ -1,5 +1,8 @@
 {
   "models/policies/go2_piper_hip095/policy.onnx": "7868164f28eb29b131da8cb39b8c31efd48e8ac2f77b4286348a57e59308d856",
   "models/policies/go2_piper_hip095/policy.pt": "e41caa2148be9f3e9c0273e627c6684c24990e280acb62de0243c4c098c2fe7c",
-  "models/policies/go2_piper_hip095/policy_contract.json": "62ec0064592eba7f2ea1fd6ad81d1eca7ef40715a8a44f68f7057d0252896e56"
+  "models/policies/go2_piper_hip095/policy_contract.json": "62ec0064592eba7f2ea1fd6ad81d1eca7ef40715a8a44f68f7057d0252896e56",
+  "models/policies/go2_piper_climb/policy.onnx": "9ae04709ed41e8f4d8b0298ca4921cffcb69d1497e6e95c37629b900f46e3c03",
+  "models/policies/go2_piper_climb/depth_latest.onnx": "c37babc74cd7e9771ad1ccb5a142cf1bc2fc0dbf0d476ce1493fb260bd4cf0b8",
+  "models/policies/go2_piper_climb/climb_contract.json": "6391ab5ab31eed509d1a5c3091e66682c465199f6b63af9eba338db33d721f64"
 }

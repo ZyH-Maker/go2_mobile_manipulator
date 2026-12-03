@@ -82,6 +82,35 @@ check("onnx_inference", inference_check)
 check("standard_policy_adapter", wrapper_check)
 
 
+def climb_skill_onnx_check():
+    import numpy as np
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from skills import ClimbSkillAdapter, HOME_ARM, HOME_LEGS_DLS2, RobotObservation
+    adapter = ClimbSkillAdapter(root / "models/policies/go2_piper_climb", prewarm=True)
+    obs = RobotObservation(
+        timestamp=0.0,
+        base_pos_w=np.zeros(3),
+        base_rotation=np.eye(3),
+        base_lin_vel_b=np.zeros(3),
+        base_ang_vel_b=np.zeros(3),
+        leg_pos_dls2=HOME_LEGS_DLS2.astype(float),
+        leg_vel_dls2=np.zeros(12),
+        arm_pos=HOME_ARM.astype(float),
+        arm_vel=np.zeros(6),
+        foot_contact=np.ones(4, dtype=bool),
+        depth_58x87=np.zeros((58, 87), dtype=np.float32),
+        depth_stamp=0.0,
+    )
+    out = adapter.step(obs)
+    assert out.leg_target_dls2.shape == (12,) and np.isfinite(out.leg_target_dls2).all()
+    assert out.arm_target_rad.shape == (6,) and np.allclose(out.arm_target_rad, HOME_ARM)
+    return {"policy": adapter.policy_name, "schema": adapter.schema, "depth_shape": [58, 87]}
+
+
+check("climb_skill_onnx_adapter", climb_skill_onnx_check)
+
+
 def binary_check(relative_path):
     path = root / relative_path
     assert path.is_file() and os.access(str(path), os.X_OK), str(path)

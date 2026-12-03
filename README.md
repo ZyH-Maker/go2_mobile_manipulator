@@ -8,10 +8,11 @@ Go2 四足底盘 + PiPER 机械臂的 ROS 2 控制项目。底盘运行已有强
 
 ```text
 go2_mobile_manipulator/
-├── arm/                  # 机械臂执行节点、两种键盘、配置与测试
-├── locomotion/           # Go2 接管、站立、策略与测试
-├── camera/reference/    # 后续相机接入参考，当前不启动
-├── models/               # 标准 Piper 限位、URDF/STL、已有底盘策略
+├── arm/                  # 机械臂执行节点（唯一 CAN 拥有者）、两种键盘、配置与测试
+├── camera/               # 前向深度相机纯 NumPy 预处理 + ROS 2 Foxy 节点、参考 launch 与测试
+├── skills/               # nav_skill / climb_skill / 未来动态臂技能统一控制器（同时发腿+臂话题）与测试
+├── locomotion/           # Go2 接管、站立、底盘策略与测试
+├── models/               # 标准 Piper 限位、URDF/STL、nav（go2_piper_hip095）与 climb（go2_piper_climb）ONNX 策略
 ├── third_party/          # 推理封装、HAL/MUSE 源码、SDK 及许可证
 ├── tools/                # 环境准备、编译、依赖检查、离线验证
 ├── docs/                 # 通用机械臂接口、开发和训练说明
@@ -20,7 +21,7 @@ go2_mobile_manipulator/
 └── runtime/              # 本机虚拟环境、编译产物、日志；不包含在源码包中
 ```
 
-## 运行
+## 运行（推荐：单技能统一腿臂模式）
 
 宿主机目录：`/home/unitree/go2_piper/go2_mobile_manipulator`。容器目录：`/workspace/go2_mobile_manipulator`。每个终端先运行 `docker exec -it go2_piper bash` 进入容器。
 
@@ -32,27 +33,81 @@ sudo ip link set can0 type can bitrate 1000000
 sudo ip link set can0 up
 ```
 
-终端 1，机械臂执行节点：
+`arm/run_executor.py` 始终是 `can0` 的唯一拥有者。每次启动只运行单个技能（`nav` 或 `climb`；二者共用同一套同时发布腿部和机械臂话题的控制器，未来动态臂技能实现 `skills.BaseSkill` 即可直接接入）。运行技能时**不要**同时开键盘节点，以免 `/follower/arm_controller/joint_trajectory` 发布者冲突。
+
+### 标准四步启动流程（零 CAN 切换、零 `ros2 service call`）
+
+```bash
+# 步骤 1（终端 1）：机械臂唯一 CAN 执行节点（开机常驻，永不切 CAN）
+source /workspace/go2_mobile_manipulator/env.sh
+python /workspace/go2_mobile_manipulator/arm/run_executor.py --can can0
+
+# 步骤 2（终端 2，跑 climb 等视觉技能时启动）：前向 D435i 深度相机节点（发布 /forward_depth_image 58x87）
+source /workspace/go2_mobile_manipulator/env.sh
+python /workspace/go2_mobile_manipulator/camera/depth_camera_node.py --source realsense --width 480 --height 270 --fps 30
+# 若已通过 realsense2_camera 发布 ROS 深度话题，可改用：
+# python /workspace/go2_mobile_manipulator/camera/depth_camera_node.py --source ros_image --image-topic /forward_camera/depth/image_rect_raw
+
+# 步骤 3（终端 3）：一键中文交互式起飞前体检（不分技能；只读零 CAN，不发机械臂轨迹）
+source /workspace/go2_mobile_manipulator/env.sh
+python /workspace/go2_mobile_manipulator/tools/preflight.py
+# 界面同时检查 Go2 底盘、PiPER 机械臂与前向深度相机：
+#   - 机械臂未接管按 Enter 接管；轻微越界（<=5°）按 R 低速恢复；
+#   - 按 S 可保存当前深度预览图至 runtime/reports/preflight/depth_preview_<时间>.pgm（及 .npy），
+#     可用 --preview-dir 自定义目录，保存后界面底部也会直接打印完整文件路径；
+#   - 未检测到相机时也会明确提示“可运行 nav，暂不可运行 climb”；确认完成后按 Q 退出。
+
+# 步骤 4（终端 3）：启动对应单技能控制器（同时发腿和臂话题）
+# 平地导航（摇杆或 /locopilot/cmd_5d / /skills/nav_goal 控制，松摇杆即停稳）：
+python /workspace/go2_mobile_manipulator/skills/run_skill.py --skill nav --interface eth1
+# 视觉爬楼梯（严格固定 --climb-speed 匀速前爬，完全忽略摇杆；深度超时立即安全停机）：
+python /workspace/go2_mobile_manipulator/skills/run_skill.py --skill climb --interface eth1 --climb-speed 0.45
+```
+
+### 宇树手柄操作对照表（`skills/run_skill.py`）
+
+| 手柄按键 / 摇杆 | `nav`（平地导航） | `climb`（视觉爬楼梯） | 触发前提与说明 |
+| --- | --- | --- | --- |
+| **`L1`** | 接管 Go2 并站立 + 自动收臂到 `HOME_ARM` → 进入 `READY` | 同左 | 需在 `WAIT` 阶段、摇杆回中，且机械臂已接管（`ready=true`） |
+| **`Y`** | 正式启动平地导航（进入 `POLICY`） | 正式启动视觉爬楼梯（进入 `POLICY`） | 需在 `READY` 阶段、摇杆回中、机械臂已到 `HOME_ARM`（`< 0.15 rad`）；`climb` 还强制要求前向深度图鲜活（`< 0.5 s`） |
+| **左摇杆前后 (`ly`)** | 前进 / 后退（最大 `±0.20 m/s`） | **忽略**（固定按 `--climb-speed` 匀速前爬） | `nav` 松开摇杆即原地稳停 |
+| **左摇杆左右 (`lx`)** | 左右横移（最大 `±0.15 m/s`） | **忽略** | — |
+| **右摇杆左右 (`rx`)** | 原地左右转向（最大 `±0.30 rad/s`） | **忽略** | — |
+| **`L2` 或 `R2`** | **立即急停锁定（`FAULT`）** | **立即急停锁定（`FAULT`）** | HAL 切软阻尼（`kp=0, kd=2`），同时自动调用 `/follower/arm_controller/hold` 原地锁死机械臂 |
+| **长按 `Start` 1.5 秒** | 故障后安全恢复 Go2 原生 Sport 并自动退出 | 同左 | 需在 `FAULT` 阶段，机身放平（倾角 `< 30°`）、四腿静止、摇杆回中且未按 `L2/R2` |
+
+其他安全与外部控制话题：
+- **技能收臂位 `HOME_ARM`**：`(0.0, 1.0, -1.2, 0.0, 0.2, 0.0)`（角度 `J1=0°, J2=+57.3°, J3=-68.8°, J4=0°, J5=+11.5°, J6=0°`），按 `L1` 后由控制器按 ≤ 25°/s 限速自动平滑收拢。
+- **深度超时保护**：`climb` 运行中若前向深度图超过 `0.5 s` 未更新，立即触发 **`FAULT` 安全停机**（底盘软阻尼 + 机械臂原地锁死）。
+- **调机身俯仰倾角与高度（仅 `nav` 及旧版 `run_base.py`）**：真机手柄摇杆仅映射三轴速度 `(vx, vy, wz)`；俯仰倾角与机身高度通过 `/locopilot/cmd_5d`（`std_msgs/Float64MultiArray`，格式 `[vx, vy, wz, pitch, height_offset]`，需 > 4 Hz 持续刷新，`0.25 s` 超时自动归零）下发，安全范围：`vx ∈ [-0.5, 0.5] m/s`、`vy ∈ [-0.25, 0.25] m/s`、`wz ∈ [-0.5, 0.5] rad/s`、`pitch ∈ [-0.30, +0.30] rad`（约 `±17°`）、`height_offset ∈ [-0.08, +0.05] m`（基准 `0.30 m`，即 `0.22 ~ 0.35 m`）。摇杆一推立即优先接管。
+- **状态与位置导航话题**：`/skills/status`（JSON 实时状态）；`nav` 模式额外支持 `/skills/nav_goal`（`std_msgs/Float64MultiArray`，`[x, y[, yaw[, frame_code]]]`，`0=world, 1=robot`）。
+
+### 急停/故障后安全恢复原生 Sport（免重启机器狗）
+
+- **方式 A（遥控器一键恢复并退出）**：在 `FAULT` 阻尼锁定时，先人工确认机械臂安全并将机器狗四腿放平静止，随后**摇杆回中 + 长按宇树遥控器 `Start` 键 1.5 秒**。程序会同时校验 5 项安全门禁（处于 `FAULT`、摇杆回中且未按 `L2/R2`、机身倾角 `|roll| < 30°` 且 `|pitch| < 30°`、腿部静止 `max|dq| < 0.5 rad/s`、连续按住满 1.5 秒）；通过后自动停止 `managed_go2_hal`（确保 `/lowcmd` 归零）、调用 `restore_sport.py` 恢复原生 Sport（`normal`，**不自动发站立指令**），随后**自动干净退出**。退出后整台狗完全交还宇树原装遥控器（可用 `L2+A` 站起/趴下及所有原生控制）；需要再次跑策略时重新启动即可。
+- **方式 B（命令行手动恢复）**：若控制器已退出，确认无任何 `/lowcmd` 发布者、机器狗放平且机械臂无干涉后执行：
 
 ```bash
 source /workspace/go2_mobile_manipulator/env.sh
-python /workspace/go2_mobile_manipulator/arm/run_executor.py --can can0
+python /workspace/go2_mobile_manipulator/locomotion/restore_sport.py --interface eth1
 ```
 
-终端 2，末端键盘：
+---
+
+## 备用模式：纯手动键盘控臂 / 旧版底盘分离模式
+
+本仓库完整保留了原版 `go2_mobile_manipulator` 的纯手动机械臂键盘与旧版分离底盘脚本，用于单独调试机械臂、或“手动键盘挥臂 + 底盘盲走”抗扰动对照测试（**不要与 `skills/run_skill.py` 同时运行**）：
+
+- **只手动控制机械臂**：先在终端 1 运行 `arm/run_executor.py --can can0`，再在终端 2 运行末端键盘或单关节键盘（二选一）：
 
 ```bash
 source /workspace/go2_mobile_manipulator/env.sh
 python /workspace/go2_mobile_manipulator/arm/keyboard_cartesian.py
+# 或单关节键盘：
+# python /workspace/go2_mobile_manipulator/arm/keyboard_joint.py
 ```
 
-也可把第二个程序替换为单关节键盘，二选一：
-
-```bash
-python /workspace/go2_mobile_manipulator/arm/keyboard_joint.py
-```
-
-只控制机械臂时运行以上两个程序即可。执行节点启动后只读，Enter 接管当前位置，R 明确申请复位/使能和轻微越界恢复。等中文界面显示“位置保持”后再运动。R 会实际运动，最多每轴恢复 5°；超过范围会拒绝。真正控制故障锁定在执行节点中，重启键盘不能解除，需要重启执行节点。
+执行节点启动后只读，Enter 接管当前位置，R 明确申请复位/使能和轻微越界恢复（最多每轴 5°）。等中文界面显示“位置保持”后再运动。真正控制故障锁定在执行节点中，重启键盘不能解除，需要重启执行节点。
 
 | 操作 | 末端键盘 | 单关节键盘 |
 |---|---|---|
@@ -62,33 +117,21 @@ python /workspace/go2_mobile_manipulator/arm/keyboard_joint.py
 | 前后 / 上下 | Q / E，W / S | — |
 | J5 / J6 | J / L，U / O | 选关节后 J / L |
 | 选择关节 / 步长 | — | 1～6；[ 0.2° / ] 0.5° |
-| 六轴 Home | B | — |
+| 六轴全零 Home | B | — |
 | 取消并保持 | P | P |
 | 快速停止并锁定 | 空格 | 空格 |
 | 请求保持并退出 | X / Ctrl+C | X / Ctrl+C |
 
-终端 3，可选的 Go2 强化学习策略：
+- **旧版底盘分离模式（只控狗腿，不发机械臂轨迹，可配合上方键盘同时挥臂）**：
 
 ```bash
 source /workspace/go2_mobile_manipulator/env.sh
 python /workspace/go2_mobile_manipulator/locomotion/run_base.py --interface eth1
 ```
 
-先完成机械臂接管/恢复，再按遥控 L1 准备 Go2；五秒插值站立并到 READY 后，Y 启动策略。B 速度命令归零、策略继续，摇杆回中后 Y 恢复；L2/R2 停止底盘并锁定。准备 PD 60/5；默认策略 PD 20/1.5，可用 `--policy-kp` / `--policy-kd` / `--policy` 指定。除遥控器三轴速度外，也支持通过 `/locopilot/cmd_5d`（`std_msgs/Float64MultiArray`，`[vx, vy, wz, pitch, height_offset]`，带 `0.25 s` 超时保护）下发五维外部指令，遥控器摇杆与 B/L2/R2 始终拥有最高优先级。
+旧版底盘手柄操作：先完成机械臂接管/恢复，再按 **`L1`** 准备（5 秒站立到 `READY`，准备 PD 60/5），摇杆回中按 **`Y`** 启动（默认策略 PD 20/1.5）；左摇杆前后 (`ly`, `±0.20 m/s`) / 左右 (`lx`, `±0.15 m/s`)、右摇杆左右 (`rx`, `±0.30 rad/s`) 控制速度；**`B`** 速度归零暂停（摇杆回中再按 `Y` 恢复）；**`L2/R2`** 软阻尼急停锁定；也支持通过 `/locopilot/cmd_5d` 下发 `[vx, vy, wz, pitch, height_offset]`（倾角与高度调节）。
 
-机械臂与底盘的停止独立。底盘程序只读真实机械臂角度，不切换机械臂模式、不发送机械臂目标。底盘接管后拒绝机械臂重新复位/使能，普通轨迹继续可用。底盘停止进入阻尼锁定（`kp=0, kd=2`），**不会自动恢复 Sport**。
-
-### 急停/故障后安全恢复原生 Sport（免重启机器狗）
-
-- **方式 A（遥控器一键恢复并退出）**：在 `FAULT` 阻尼锁定时，先人工确认机械臂安全并将机器狗四腿放平静止，随后**摇杆回中 + 长按宇树遥控器 `Start` 键 1.5 秒**。程序会同时校验 5 项安全门禁（处于 `FAULT`、摇杆回中且未按 `L2/R2`、机身倾角 `|roll| < 30°` 且 `|pitch| < 30°`、腿部静止 `max|dq| < 0.5 rad/s`、连续按住满 1.5 秒）；通过后 `run_base.py` 自动停止 `managed_go2_hal`（确保 `/lowcmd` 归零）、调用 `restore_sport.py` 恢复原生 Sport（`normal`，**不自动发站立指令**），随后**自动干净退出**。退出后整台狗完全交还宇树原装遥控器（可用 `L2+A` 站起/趴下及所有原生控制，不会在后台误触 `L1`）；需要再次跑 RL 策略时重新启动 `run_base.py` 即可（只读 `WAIT` 阶段也不拦截 `L2`，启动前或等待时均可先用 `L2+A` 站起）。
-- **方式 B（命令行手动恢复）**：若 `run_base.py` 已退出，确认无任何 `/lowcmd` 发布者、机器狗放平且机械臂无干涉后执行：
-
-```bash
-source /workspace/go2_mobile_manipulator/env.sh
-python /workspace/go2_mobile_manipulator/locomotion/restore_sport.py --interface eth1
-```
-
-## 控制器和相机扩展
+## 文档与上游关系
 
 底盘策略的上游关系、论文来源、重新训练、台阶训练、更换机器人模型和部署适配，见 [底盘策略训练与部署说明](docs/policy_training.md)。
 
